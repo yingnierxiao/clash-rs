@@ -46,6 +46,9 @@ redundant_clone = "deny"
 needless_collect = "deny"
 
 [patch.crates-io]
+hickory-net = { git = "https://github.com/yingnierxiao/hickory-dns.git", rev = "d7e3c0ad885749576290e384708341d2fa329477" }
+hickory-proto = { git = "https://github.com/yingnierxiao/hickory-dns.git", rev = "d7e3c0ad885749576290e384708341d2fa329477" }
+hickory-resolver = { git = "https://github.com/yingnierxiao/hickory-dns.git", rev = "d7e3c0ad885749576290e384708341d2fa329477" }
 rustls = { git = "https://github.com/Watfaq/rustls.git", branch = "watfaq/0.23.46" }
 tokio-rustls = { git = "https://github.com/Watfaq/tokio-rustls.git", branch = "watfaq/0.26.4" }
 

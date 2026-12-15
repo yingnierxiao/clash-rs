@@ -234,7 +234,7 @@ moka = { version = "0.12", features = ["future"] }
 # quinn/tls.rs imports `quinn::outbound`, which only exists with `client`.
 # Without it, a build without the `tuic` feature (e.g. `cargo test -p
 # clash-lib`) fails to compile wind-tuic.
-wind-tuic = { git = "https://github.com/rust-proxy/wind", rev = "071024d3b1d746884fe96eb7e599b0df8f542ec8", default-features = false, features = ["server", "client", "quinn"] }
+wind-tuic = { git = "https://github.com/rust-proxy/wind", rev = "071024d3b1d746884fe96eb7e599b0df8f542ec8", default-features = false, features = ["server", "client", "quinn", "aws-lc-rs"] }
 wind-base = { git = "https://github.com/rust-proxy/wind", rev = "071024d3b1d746884fe96eb7e599b0df8f542ec8" }
 eyre = "0.6"
 

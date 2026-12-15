@@ -11,7 +11,7 @@ use std::{
 use async_trait::async_trait;
 
 use hickory_net::{
-    BufDnsStreamHandle, DnsHandle, client,
+    BufDnsStreamHandle, DnsHandle, NetError, client,
     h2::HttpsClientStream,
     tcp::TcpClientStream,
     tls::tls_client_connect,
@@ -64,6 +64,10 @@ impl Display for DNSNetMode {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "dns_client_doh_tests.rs"]
+mod doh_tests;
 
 #[cfg(test)]
 mod tests {
@@ -191,7 +195,7 @@ mod tests {
         client.cfg = DnsConfig::Tcp(addr, None, client.proxy.clone(), None);
         client.net = DNSNetMode::Tcp;
         client.stream_slots = Some(Semaphore::new(STREAM_QUERY_LIMIT));
-        let handle = client.connect().await.unwrap();
+        let (handle, _) = client.connect().await.unwrap();
         let mut msg = Message::query();
         msg.add_query(op::Query::query(
             Name::from_ascii("batch.test.").unwrap(),
@@ -524,10 +528,14 @@ impl DnsClient {
     }
 
     /// The current client handle, if its background task is still running.
-    async fn live_client(&self) -> Option<client::Client<DnsRuntimeProvider>> {
+    async fn live_client(
+        &self,
+    ) -> Option<(client::Client<DnsRuntimeProvider>, u64)> {
         let inner = self.inner.read().await;
         match (&inner.c, &inner.bg_handle) {
-            (Some(c), Some(bg)) if !bg.is_finished() => Some(c.clone()),
+            (Some(c), Some(bg)) if !bg.is_finished() => {
+                Some((c.clone(), inner.generation))
+            }
             _ => None,
         }
     }
@@ -535,7 +543,9 @@ impl DnsClient {
     /// Connects and publishes the new client. A connection that a reset
     /// overtook may use the interface from before it: it is dropped, and
     /// the connect repeated with the current one. Run under `rebuild_lock`.
-    async fn connect(&self) -> anyhow::Result<client::Client<DnsRuntimeProvider>> {
+    async fn connect(
+        &self,
+    ) -> anyhow::Result<(client::Client<DnsRuntimeProvider>, u64)> {
         loop {
             let generation = self.inner.read().await.generation;
             let (client, bg) = self.rebuild_with_retries().await?;
@@ -555,7 +565,7 @@ impl DnsClient {
         generation: u64,
         client: client::Client<DnsRuntimeProvider>,
         bg: JoinHandle<()>,
-    ) -> Option<client::Client<DnsRuntimeProvider>> {
+    ) -> Option<(client::Client<DnsRuntimeProvider>, u64)> {
         let mut inner = self.inner.write().await;
         if inner.generation != generation {
             bg.abort();
@@ -563,7 +573,64 @@ impl DnsClient {
         }
         inner.c = Some(client.clone());
         inner.bg_handle = Some(bg);
-        Some(client)
+        inner.generation = inner.generation.wrapping_add(1);
+        Some((client, inner.generation))
+    }
+
+    /// 只使出错查询所属的连接失效，旧连接的迟到结果不能关闭新连接。
+    async fn invalidate(&self, generation: u64) {
+        let mut inner = self.inner.write().await;
+        if inner.generation != generation {
+            return;
+        }
+        inner.generation = inner.generation.wrapping_add(1);
+        inner.c = None;
+        if let Some(bg) = inner.bg_handle.take() {
+            bg.abort();
+        }
+    }
+
+    async fn connection(
+        &self,
+    ) -> anyhow::Result<(client::Client<DnsRuntimeProvider>, u64)> {
+        if let Some(client) = self.live_client().await {
+            return Ok(client);
+        }
+        let _rebuild = self.rebuild_lock.lock().await;
+        match self.live_client().await {
+            Some(client) => Ok(client),
+            None => self.connect().await,
+        }
+    }
+
+    async fn exchange_inner(&self, msg: &Message) -> anyhow::Result<Message> {
+        let _permit = match &self.stream_slots {
+            Some(slots) => Some(slots.acquire().await?),
+            None => None,
+        };
+        for attempt in 0..=1 {
+            let (client, generation) = self.connection().await?;
+            let mut outbound = msg.clone();
+            self.apply_edns_client_subnet(&mut outbound);
+            if outbound.metadata.id == 0 {
+                outbound.metadata.id = rand::random();
+            }
+            let req = DnsRequest::new(outbound, DnsRequestOptions::default());
+            match client.send(req).first_answer().await {
+                Ok(response) => return Ok(response.into_message()),
+                Err(NetError::RequestNotSent(cause))
+                    if attempt == 0
+                        && self.net == DNSNetMode::DoH
+                        && cause.is_connection_closed() =>
+                {
+                    // 只交接明确未发送的请求，保持同一上游和同一查询的总超时预算。
+                    info!(%cause, generation, "DoH closed before dispatch; replacing connection");
+                    self.invalidate(generation).await;
+                }
+                Err(error) => return Err(Error::DNSError(error.to_string()).into()),
+            }
+        }
+        unreachable!()
     }
 
     /// Rebuild the DNS stream with retries, waiting between attempts.
@@ -858,7 +925,7 @@ impl Client for DnsClient {
 
     async fn reset(&self) {
         let mut inner = self.inner.write().await;
-        inner.generation += 1;
+        inner.generation = inner.generation.wrapping_add(1);
         if let Some(bg) = inner.bg_handle.take() {
             bg.abort();
         }
@@ -867,46 +934,13 @@ impl Client for DnsClient {
 
     #[instrument(skip(msg), level = "trace")]
     async fn exchange(&self, msg: &Message) -> anyhow::Result<Message> {
-        let _permit = match &self.stream_slots {
-            Some(slots) => Some(slots.acquire().await?),
-            None => None,
-        };
-        // Neither lock is held across the upstream query: the client handle
-        // is cloned out, and (re)connects run under `rebuild_lock` only.
-        let client = match self.live_client().await {
-            Some(client) => client,
-            None => {
-                let _rebuild = self.rebuild_lock.lock().await;
-                // Another query may have rebuilt the stream while we waited.
-                match self.live_client().await {
-                    Some(client) => client,
-                    None => {
-                        if self.inner.read().await.bg_handle.is_some() {
-                            warn!(
-                                "dns client background task is finished, likely \
-                                 connection closed, restarting a new one"
-                            );
-                        } else {
-                            info!("initializing dns client: {}", &self.cfg);
-                        }
-                        self.connect().await?
-                    }
-                }
-            }
-        };
-
-        let mut outbound = msg.clone();
-        self.apply_edns_client_subnet(&mut outbound);
-        if outbound.metadata.id == 0 {
-            outbound.metadata.id = rand::random();
+        if self.net == DNSNetMode::DoH {
+            tokio::time::timeout(Duration::from_secs(5), self.exchange_inner(msg))
+                .await
+                .map_err(|_| Error::DNSError(NetError::Timeout.to_string()))?
+        } else {
+            self.exchange_inner(msg).await
         }
-        let req = DnsRequest::new(outbound, DnsRequestOptions::default());
-        let response = client
-            .send(req)
-            .first_answer()
-            .await
-            .map_err(|err| Error::DNSError(err.to_string()))?;
-        Ok(response.into_message())
     }
 }
 
