@@ -156,6 +156,14 @@ impl Handler {
         };
 
         let mut transport = TransportConfig::default();
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "windows",
+            target_os = "linux"
+        ))]
+        crate::hilinka_desktop_quic::configure(&mut transport);
+        #[cfg(target_os = "ios")]
+        crate::hilinka_ios_quic::configure(&mut transport);
         if opts.disable_mtu_discovery {
             tracing::debug!("disable mtu discovery");
             transport.mtu_discovery_config(None);
@@ -572,6 +580,11 @@ impl HysteriaConnection {
 
         // Keep payload bytes read in the same chunk as the response.
         let parts = framed_rx.into_parts();
+        debug!(
+            stream_id = ?tx.id(),
+            destination = %sess.destination,
+            "hysteria2 outbound TCP stream opened"
+        );
         Ok(HystStream::with_prefix(
             tx,
             parts.io,

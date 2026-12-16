@@ -400,6 +400,16 @@ async fn run(
     #[cfg(windows)]
     let closing_device = device.clone();
 
+    struct ReadyGuard;
+    impl Drop for ReadyGuard {
+        fn drop(&mut self) {
+            crate::hilinka_platform::TUN_READY
+                .store(false, std::sync::atomic::Ordering::Release);
+        }
+    }
+    let _ready = ReadyGuard;
+    crate::hilinka_platform::TUN_READY
+        .store(true, std::sync::atomic::Ordering::Release);
     // The stack is rebuilt over the same device when the outbound interface
     // changes, so sessions started afterwards bind to the new one. TCP
     // sessions accepted by the old stack end with it.
@@ -424,6 +434,8 @@ async fn run(
                 cfg.so_mark,
                 &resolver,
                 &cfg.dns_interception,
+                cfg.gateway,
+                cfg.gateway_v6,
                 &generation,
             ) => Some(Err(e)),
             () = handle_inbound_datagram(
@@ -433,6 +445,8 @@ async fn run(
                 iface,
                 cfg.so_mark,
                 cfg.dns_interception.clone(),
+                cfg.gateway,
+                cfg.gateway_v6,
             ) => Some(Err(stopped("UDP handler"))),
             () = network.rebound() => None,
             () = cancellation_token.cancelled() => {
@@ -580,6 +594,8 @@ async fn accept_tcp(
     so_mark: Option<crate::app::net::SocketMark>,
     resolver: &ThreadSafeDNSResolver,
     dns_hijack: &TunDnsHijack,
+    gateway: ipnet::Ipv4Net,
+    gateway_v6: Option<ipnet::Ipv6Net>,
     generation: &CancellationToken,
 ) -> Error {
     let mut dns_sessions = futures::stream::FuturesUnordered::new();
@@ -611,6 +627,8 @@ async fn accept_tcp(
             dispatcher.clone(),
             default_interface.clone(),
             so_mark,
+            gateway,
+            gateway_v6,
         );
         let generation = generation.clone();
         tokio::spawn(async move {

@@ -8,7 +8,12 @@ pub fn add_route(via: &OutboundInterface, dest: &IpNet) -> std::io::Result<()> {
         IpNet::V6(_) => "-inet6",
     };
     let mut cmd = std::process::Command::new("route");
-    cmd.args(["add", family, &dest.to_string(), "-interface", &via.name]);
+    let gateway = match dest {
+        IpNet::V4(_) => via.addr_v4.map(std::net::IpAddr::V4),
+        IpNet::V6(_) => via.addr_v6.map(std::net::IpAddr::V6),
+    }
+    .ok_or_else(|| std::io::Error::other("TUN interface gateway address missing"))?;
+    cmd.args(["add", family, &dest.to_string(), &gateway.to_string()]);
     super::command::run(&mut cmd)
 }
 

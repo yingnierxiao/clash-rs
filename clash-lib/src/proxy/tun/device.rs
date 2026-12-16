@@ -24,11 +24,15 @@ pub(super) struct Opened {
 
 impl Opened {
     fn new(device: Arc<tun_rs::AsyncDevice>, created: bool) -> Self {
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
         // A device handed over as a file descriptor may not tell its index.
         let index = device.if_index().inspect_err(|e| {
             tracing::warn!("cannot tell the TUN's interface index: {e}");
         });
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
         let receiving = index.as_ref().ok().copied().map(ReceivingTun::register);
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        let receiving = None;
         Self {
             device,
             #[cfg(windows)]
@@ -56,40 +60,39 @@ struct NamedDevice {
 
 impl DeviceSource {
     fn parse(device_id: &str) -> Result<Self, Error> {
-        let source = match Url::parse(device_id) {
-            // Not a URL: the whole string is the interface name.
-            Err(_) => Self::Named(NamedDevice {
-                name: device_id.to_owned(),
-                #[cfg(target_os = "windows")]
-                guid: None,
-            }),
-            Ok(url) => {
-                let host =
+        let source =
+            match Url::parse(device_id) {
+                // Not a URL: the whole string is the interface name.
+                Err(_) => Self::Named(NamedDevice {
+                    name: device_id.to_owned(),
+                    #[cfg(target_os = "windows")]
+                    guid: None,
+                }),
+                Ok(url) => {
+                    let host =
                     url.host_str().filter(|h| !h.is_empty()).ok_or_else(|| {
                         Error::InvalidConfig(format!(
                             "invalid device id: {device_id}. missing fd or device \
                              name"
                         ))
                     })?;
-                match url.scheme() {
-                    "fd" => {
-                        Self::Fd(host.parse().map_err(|e| {
+                    match url.scheme() {
+                        "fd" => Self::Fd(host.parse().map_err(|e| {
                             Error::InvalidConfig(format!("tun fd {e}"))
-                        })?)
-                    }
-                    "dev" => Self::Named(NamedDevice {
-                        name: host.to_owned(),
-                        #[cfg(target_os = "windows")]
-                        guid: parse_guid(&url)?,
-                    }),
-                    _ => {
-                        return Err(Error::InvalidConfig(format!(
-                            "invalid device id: {device_id}"
-                        )));
+                        })?),
+                        "dev" => Self::Named(NamedDevice {
+                            name: host.to_owned(),
+                            #[cfg(target_os = "windows")]
+                            guid: parse_guid(&url)?,
+                        }),
+                        _ => {
+                            return Err(Error::InvalidConfig(format!(
+                                "invalid device id: {device_id}"
+                            )));
+                        }
                     }
                 }
-            }
-        };
+            };
 
         if let Self::Named(dev) = &source
             && cfg!(target_os = "macos")
@@ -248,7 +251,13 @@ fn open_fd(fd: u32) -> Result<tun_rs::AsyncDevice, Error> {
     tracing::info!("tun started with fd {}", fd);
     // SAFETY: the fd comes from the configuration, whose owner (typically
     // the platform VPN service) hands it over to us for the device lifetime.
-    Ok(unsafe { tun_rs::AsyncDevice::from_fd(fd as _)? })
+    Ok(unsafe {
+        let owned = libc::dup(fd as i32);
+        if owned < 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        tun_rs::AsyncDevice::from_fd(owned)?
+    })
 }
 
 #[cfg(not(unix))]

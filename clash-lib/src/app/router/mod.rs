@@ -489,6 +489,9 @@ pub fn map_rule_type(
                 unreachable!("you shouldn't nest rule-set within another rule-set")
             }
         },
+        RuleKind::HilinkaQuic { target } => {
+            Box::new(rules::hilinka_quic::QuicRule { target })
+        }
         RuleKind::Network {
             network, target, ..
         } => Box::new(rules::network::NetworkRule { network, target }),

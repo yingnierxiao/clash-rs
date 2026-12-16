@@ -86,6 +86,7 @@ mod tests {
                 c: None,
                 bg_handle: None,
                 generation: 0,
+                network_generation: crate::app::net::network_generation(),
             })),
             rebuild_lock: Default::default(),
             cfg: DnsConfig::Udp(addr, None, proxy.clone(), None),
@@ -133,6 +134,25 @@ mod tests {
         client.reset().await;
         let inner = client.inner.read().await;
         assert!(inner.c.is_none() && inner.bg_handle.is_none());
+    }
+
+    #[tokio::test]
+    async fn network_change_drops_the_dns_connection() {
+        let client = client_with_ecs(None);
+        let bg = tokio::spawn(std::future::pending::<()>());
+        {
+            let mut inner = client.inner.write().await;
+            inner.bg_handle = Some(bg);
+            inner.network_generation =
+                crate::app::net::network_generation().wrapping_sub(1);
+        }
+        client.invalidate_if_network_changed().await;
+        let inner = client.inner.read().await;
+        assert!(inner.c.is_none() && inner.bg_handle.is_none());
+        assert_eq!(
+            inner.network_generation,
+            crate::app::net::network_generation()
+        );
     }
 
     #[tokio::test]
@@ -493,6 +513,8 @@ struct Inner {
     /// Bumped by `reset`: a connection set up before it may use the old
     /// interface, and is not kept.
     generation: u64,
+    /// Network switch generation the live upstream connection belongs to.
+    network_generation: u64,
 }
 
 const STREAM_QUERY_LIMIT: usize = 32;
@@ -527,13 +549,18 @@ impl DnsClient {
         }
     }
 
-    /// The current client handle, if its background task is still running.
+    /// The current client handle, if its background task is still running
+    /// on the current network generation.
     async fn live_client(
         &self,
     ) -> Option<(client::Client<DnsRuntimeProvider>, u64)> {
         let inner = self.inner.read().await;
         match (&inner.c, &inner.bg_handle) {
-            (Some(c), Some(bg)) if !bg.is_finished() => {
+            (Some(c), Some(bg))
+                if !bg.is_finished()
+                    && inner.network_generation
+                        == crate::app::net::network_generation() =>
+            {
                 Some((c.clone(), inner.generation))
             }
             _ => None,
@@ -548,8 +575,12 @@ impl DnsClient {
     ) -> anyhow::Result<(client::Client<DnsRuntimeProvider>, u64)> {
         loop {
             let generation = self.inner.read().await.generation;
+            let network_generation = crate::app::net::network_generation();
             let (client, bg) = self.rebuild_with_retries().await?;
-            if let Some(client) = self.publish(generation, client, bg).await {
+            if let Some(client) = self
+                .publish_for_generation(generation, network_generation, client, bg)
+                .await
+            {
                 return Ok(client);
             }
             info!(
@@ -560,20 +591,56 @@ impl DnsClient {
     }
 
     /// Stores the client unless a reset happened since `generation`.
+    #[cfg(test)]
     async fn publish(
         &self,
         generation: u64,
         client: client::Client<DnsRuntimeProvider>,
         bg: JoinHandle<()>,
     ) -> Option<(client::Client<DnsRuntimeProvider>, u64)> {
+        let network_generation = crate::app::net::network_generation();
+        self.publish_for_generation(generation, network_generation, client, bg)
+            .await
+    }
+
+    async fn publish_for_generation(
+        &self,
+        generation: u64,
+        network_generation: u64,
+        client: client::Client<DnsRuntimeProvider>,
+        bg: JoinHandle<()>,
+    ) -> Option<(client::Client<DnsRuntimeProvider>, u64)> {
         let mut inner = self.inner.write().await;
-        if inner.generation != generation {
+        if inner.generation != generation
+            || crate::app::net::network_generation() != network_generation
+        {
             bg.abort();
             return None;
         }
         inner.c = Some(client.clone());
+        if inner
+            .bg_handle
+            .as_ref()
+            .is_some_and(|previous| previous.is_finished())
+        {
+            let previous = inner.bg_handle.take().expect("finished DNS task handle");
+            match previous.await {
+                Ok(()) => warn!(
+                    upstream = %self.id(), generation,
+                    exit_state = "returned",
+                    "DNS upstream background task exited; replacing client"
+                ),
+                Err(error) => tracing::warn!(
+                    upstream = %self.id(), generation,
+                    exit_state = if error.is_panic() { "panic" } else { "cancelled" },
+                    task_error = %error,
+                    "DNS upstream background task failed; replacing client"
+                ),
+            }
+        }
         inner.bg_handle = Some(bg);
         inner.generation = inner.generation.wrapping_add(1);
+        inner.network_generation = network_generation;
         Some((client, inner.generation))
     }
 
@@ -590,6 +657,20 @@ impl DnsClient {
         }
     }
 
+    async fn invalidate_if_network_changed(&self) {
+        let mut inner = self.inner.write().await;
+        let current = crate::app::net::network_generation();
+        if inner.network_generation == current {
+            return;
+        }
+        inner.generation = inner.generation.wrapping_add(1);
+        inner.c = None;
+        if let Some(bg) = inner.bg_handle.take() {
+            bg.abort();
+        }
+        inner.network_generation = current;
+    }
+
     async fn connection(
         &self,
     ) -> anyhow::Result<(client::Client<DnsRuntimeProvider>, u64)> {
@@ -597,6 +678,7 @@ impl DnsClient {
             return Ok(client);
         }
         let _rebuild = self.rebuild_lock.lock().await;
+        self.invalidate_if_network_changed().await;
         match self.live_client().await {
             Some(client) => Ok(client),
             None => self.connect().await,
@@ -624,7 +706,14 @@ impl DnsClient {
                         && cause.is_connection_closed() =>
                 {
                     // 只交接明确未发送的请求，保持同一上游和同一查询的总超时预算。
-                    info!(%cause, generation, "DoH closed before dispatch; replacing connection");
+                    info!(
+                        upstream = %self.id(),
+                        query = %msg.queries.first().map(|query| query.name().to_ascii()).unwrap_or_default(),
+                        query_type = ?msg.queries.first().map(|query| query.query_type()),
+                        original_request_id = msg.metadata.id,
+                        %cause, generation,
+                        "DoH closed before dispatch; replacing connection"
+                    );
                     self.invalidate(generation).await;
                 }
                 Err(error) => return Err(Error::DNSError(error.to_string()).into()),
@@ -752,6 +841,7 @@ impl DnsClient {
                         c: None,
                         bg_handle: None,
                         generation: 0,
+                        network_generation: crate::app::net::network_generation(),
                     })),
                     rebuild_lock: Default::default(),
                     cfg,
@@ -778,6 +868,7 @@ impl DnsClient {
                         c: None,
                         bg_handle: None,
                         generation: 0,
+                        network_generation: crate::app::net::network_generation(),
                     })),
                     rebuild_lock: Default::default(),
 
@@ -806,6 +897,7 @@ impl DnsClient {
                         c: None,
                         bg_handle: None,
                         generation: 0,
+                        network_generation: crate::app::net::network_generation(),
                     })),
                     rebuild_lock: Default::default(),
                     cfg,
@@ -833,6 +925,7 @@ impl DnsClient {
                         c: None,
                         bg_handle: None,
                         generation: 0,
+                        network_generation: crate::app::net::network_generation(),
                     })),
                     rebuild_lock: Default::default(),
 
@@ -917,6 +1010,26 @@ impl Debug for DnsClient {
     }
 }
 
+struct DnsExchangeTrace<'a> {
+    upstream: &'a DnsClient,
+    message: &'a Message,
+    completed: bool,
+}
+
+impl Drop for DnsExchangeTrace<'_> {
+    fn drop(&mut self) {
+        if !self.completed {
+            tracing::debug!(
+                upstream = %self.upstream.id(),
+                query = %self.message.queries.first().map(|query| query.name().to_ascii()).unwrap_or_default(),
+                query_type = ?self.message.queries.first().map(|query| query.query_type()),
+                original_request_id = self.message.metadata.id,
+                "DNS upstream query future canceled before response"
+            );
+        }
+    }
+}
+
 #[async_trait]
 impl Client for DnsClient {
     fn id(&self) -> String {
@@ -934,13 +1047,29 @@ impl Client for DnsClient {
 
     #[instrument(skip(msg), level = "trace")]
     async fn exchange(&self, msg: &Message) -> anyhow::Result<Message> {
-        if self.net == DNSNetMode::DoH {
-            tokio::time::timeout(Duration::from_secs(5), self.exchange_inner(msg))
+        let mut trace =
+            tracing::enabled!(tracing::Level::DEBUG).then(|| DnsExchangeTrace {
+                upstream: self,
+                message: msg,
+                completed: false,
+            });
+        let result = async {
+            if self.net == DNSNetMode::DoH {
+                tokio::time::timeout(
+                    Duration::from_secs(5),
+                    self.exchange_inner(msg),
+                )
                 .await
                 .map_err(|_| Error::DNSError(NetError::Timeout.to_string()))?
-        } else {
-            self.exchange_inner(msg).await
+            } else {
+                self.exchange_inner(msg).await
+            }
         }
+        .await;
+        if let Some(trace) = &mut trace {
+            trace.completed = true;
+        }
+        result
     }
 }
 

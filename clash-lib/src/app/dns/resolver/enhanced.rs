@@ -58,6 +58,7 @@ type LookupResult =
 
 pub struct EnhancedResolver {
     ipv6: AtomicBool,
+    hilinka_policy: Option<Arc<crate::hilinka_policy::Policy>>,
     hosts: Option<trie::StringTrie<net::IpAddr>>,
     main: Vec<ThreadSafeDNSClient>,
     pending_lookups: SingleFlight<op::Query, LookupResult>,
@@ -75,8 +76,13 @@ pub struct EnhancedResolver {
 
     fake_dns: Option<FakeDns>,
 
-    reverse_lookup_cache:
-        Option<Arc<RwLock<lru_time_cache::LruCache<net::IpAddr, String>>>>,
+    reverse_lookup_cache: Option<
+        Arc<
+            RwLock<
+                lru_time_cache::LruCache<net::IpAddr, (String, std::time::Instant)>,
+            >,
+        >,
+    >,
 
     /// Resolves the hostnames of encrypted nameservers.
     bootstrap: Option<Arc<EnhancedResolver>>,
@@ -95,6 +101,7 @@ impl EnhancedResolver {
         EnhancedResolver {
             pending_lookups: Default::default(),
             ipv6: AtomicBool::new(false),
+            hilinka_policy: None,
             hosts: None,
             main: make_clients(
                 vec![NameServer {
@@ -164,6 +171,7 @@ impl EnhancedResolver {
         let default_resolver = Arc::new(EnhancedResolver {
             pending_lookups: Default::default(),
             ipv6: AtomicBool::new(false),
+            hilinka_policy: None,
             hosts: None,
             main: make_clients(
                 cfg.default_nameserver.clone(),
@@ -242,6 +250,7 @@ impl EnhancedResolver {
         Self {
             pending_lookups: Default::default(),
             ipv6: AtomicBool::new(cfg.ipv6),
+            hilinka_policy: cfg.hilinka_policy.clone(),
             main: make_clients(
                 cfg.nameserver.clone(),
                 Some(default_resolver.clone()),
@@ -376,12 +385,16 @@ impl EnhancedResolver {
 
             reverse_lookup_cache: Some(Arc::new(RwLock::new(
                 lru_time_cache::LruCache::with_expiry_duration_and_capacity(
-                    Duration::from_secs(3), /* should be shorter than TTL so
-                                             * client won't be connecting to a
-                                             * different server after the ip is
-                                             * reverse mapped to hostname and
-                                             * being resolved again */
-                    1024,
+                    Duration::from_secs(if cfg.hilinka_policy.is_some() {
+                        86400
+                    } else {
+                        3
+                    }),
+                    if cfg.hilinka_policy.is_some() {
+                        8192
+                    } else {
+                        1024
+                    },
                 ),
             ))),
             bootstrap: Some(default_resolver),
@@ -421,9 +434,24 @@ impl EnhancedResolver {
                         );
                         failed_reply = Some(msg);
                     }
-                    Ok(msg) => return Ok(msg),
+                    Ok(msg) => {
+                        debug!(
+                            query = %message.queries.first().map(|query| query.name().to_ascii()).unwrap_or_default(),
+                            query_type = ?message.queries.first().map(|query| query.query_type()),
+                            winner = %c.id(),
+                            canceled_upstream_count = queries.len(),
+                            "DNS resolver race completed"
+                        );
+                        return Ok(msg);
+                    }
                     Err(e) => {
-                        error!(client = c.id(), err = ?e, "resolve error");
+                        error!(
+                            client = %c.id(),
+                            query = %message.queries.first().map(|query| query.name().to_ascii()).unwrap_or_default(),
+                            query_type = ?message.queries.first().map(|query| query.query_type()),
+                            err = ?e,
+                            "DNS upstream query failed"
+                        );
                         last_err = Some(e);
                     }
                 }
@@ -441,7 +469,14 @@ impl EnhancedResolver {
 
         tokio::select! {
             result = race => result,
-            _ = timeout => Err(Error::DNSError("DNS query timeout".into()).into())
+            _ = timeout => {
+                warn!(
+                    query = %message.queries.first().map(|query| query.name().to_ascii()).unwrap_or_default(),
+                    query_type = ?message.queries.first().map(|query| query.query_type()),
+                    "DNS resolver race timed out after 10 seconds"
+                );
+                Err(Error::DNSError("DNS query timeout".into()).into())
+            }
         }
     }
 
@@ -507,6 +542,27 @@ impl EnhancedResolver {
 
         trace!(q = q.to_string(), "start");
 
+        if let Some(policy) = &self.hilinka_policy {
+            let host = q.name().to_ascii();
+            let selected = policy.select(&host, u16::from(q.query_type()));
+            if matches!(
+                selected,
+                crate::hilinka_policy::Group::Block
+                    | crate::hilinka_policy::Group::Empty
+            ) {
+                let mut reply = build_dns_response_message(message, true, false);
+                reply.metadata.response_code =
+                    if selected == crate::hilinka_policy::Group::Block {
+                        op::ResponseCode::Refused
+                    } else {
+                        op::ResponseCode::NoError
+                    };
+                return Ok(reply);
+            }
+            if !policy.ipv6 && q.query_type() == rr::RecordType::AAAA {
+                return Ok(build_dns_response_message(message, true, false));
+            }
+        }
         let cache_generation = if let Some(lru_lock) = &self.lru_cache
             && let Ok(guard) = lru_lock.read()
         {
@@ -549,6 +605,22 @@ impl EnhancedResolver {
         let q = message.queries.first().unwrap();
 
         let query = async move {
+            if let Some(policy) = &self.hilinka_policy {
+                let host = q.name().to_ascii();
+                let key = match policy.select(&host, u16::from(q.query_type())) {
+                    crate::hilinka_policy::Group::Direct => "hilinka-direct.invalid",
+                    _ => "hilinka-proxy.invalid",
+                };
+                if let Some(clients) = self
+                    .policy
+                    .as_ref()
+                    .and_then(|tree| tree.search(key))
+                    .and_then(|node| node.get_data())
+                {
+                    return EnhancedResolver::batch_exchange(clients, message).await;
+                }
+                return Err(anyhow!("HiLinka DNS group is missing"));
+            }
             if EnhancedResolver::is_ip_request(q) {
                 return self.ip_exchange(message).await;
             }
@@ -600,7 +672,14 @@ impl EnhancedResolver {
 
     fn fake_dns_for(&self, host: &str) -> Option<&FakeDns> {
         self.fake_dns.as_ref().filter(|pool| {
-            !self.is_proxy_server_domain(host) && !pool.should_skip(host)
+            !self.is_proxy_server_domain(host)
+                && self
+                    .hilinka_policy
+                    .as_ref()
+                    .map(|policy| {
+                        policy.select(host, 1) == crate::hilinka_policy::Group::Fake
+                    })
+                    .unwrap_or_else(|| !pool.should_skip(host))
         })
     }
 
@@ -732,10 +811,21 @@ impl EnhancedResolver {
             .collect()
     }
 
-    async fn save_reverse_lookup(&self, ip: net::IpAddr, domain: String) {
+    async fn save_reverse_lookup(&self, ip: net::IpAddr, domain: String, ttl: u32) {
         if let Some(lru) = &self.reverse_lookup_cache {
             trace!("reverse lookup cache insert: {} -> {}", ip, domain);
-            lru.write().await.insert(ip, domain);
+            let lifetime = if self.hilinka_policy.is_some() {
+                ttl.min(86400)
+            } else {
+                3
+            };
+            lru.write().await.insert(
+                ip,
+                (
+                    domain,
+                    std::time::Instant::now() + Duration::from_secs(lifetime as u64),
+                ),
+            );
         }
     }
 }
@@ -760,6 +850,11 @@ impl EnhancedResolver {
 
 #[async_trait]
 impl ClashResolver for EnhancedResolver {
+    fn hilinka_fake_ip_for(&self, host: &str) -> bool {
+        self.hilinka_policy.as_ref().is_none_or(|policy| {
+            policy.select(host, 1) == crate::hilinka_policy::Group::Fake
+        })
+    }
     #[instrument(skip(self), level = "trace")]
     async fn resolve(
         &self,
@@ -870,8 +965,10 @@ impl ClashResolver for EnhancedResolver {
         if let Some(lru) = &self.reverse_lookup_cache
             && let Some(cached) = lru.read().await.peek(&ip)
         {
-            trace!("reverse lookup cache hit: {cached} -> {ip}");
-            return Some(cached.clone());
+            if cached.1 > std::time::Instant::now() {
+                trace!("reverse lookup cache hit: {} -> {ip}", cached.0);
+                return Some(cached.0.clone());
+            }
         }
 
         None
@@ -879,7 +976,29 @@ impl ClashResolver for EnhancedResolver {
 
     #[instrument(skip(self), level = "trace")]
     async fn exchange(&self, message: &op::Message) -> anyhow::Result<op::Message> {
-        let rv = self.exchange(message).await?;
+        let mut rv = self.exchange(message).await?;
+        if self.hilinka_policy.is_some() && !self.ipv6.load(Relaxed) {
+            fn strip(value: &mut rr::rdata::SVCB) {
+                use rr::rdata::svcb::{SvcParamKey, SvcParamValue};
+                value.svc_params.retain_mut(|(key, data)| {
+                    if *key == SvcParamKey::Ipv6Hint {
+                        return false;
+                    }
+                    if let SvcParamValue::Mandatory(required) = data {
+                        required.0.retain(|key| *key != SvcParamKey::Ipv6Hint);
+                        return !required.0.is_empty();
+                    }
+                    true
+                });
+            }
+            for record in &mut rv.answers {
+                match &mut record.data {
+                    rr::RData::HTTPS(value) => strip(&mut value.0),
+                    rr::RData::SVCB(value) => strip(value),
+                    _ => {}
+                }
+            }
+        }
         let hostname = message
             .queries
             .first()
@@ -888,10 +1007,39 @@ impl ClashResolver for EnhancedResolver {
             .to_utf8()
             .trim_end_matches('.')
             .to_owned();
-        let ip_list = EnhancedResolver::ip_list_of_message(&rv);
+        let mut ip_list = EnhancedResolver::ip_list_of_message(&rv);
+        if self.hilinka_policy.is_some() {
+            for record in &rv.answers {
+                let svcb = match &record.data {
+                    rr::RData::HTTPS(value) => Some(&value.0),
+                    rr::RData::SVCB(value) => Some(value),
+                    _ => None,
+                };
+                if let Some(svcb) = svcb {
+                    for (_, parameter) in &svcb.svc_params {
+                        if let rr::rdata::svcb::SvcParamValue::Ipv4Hint(hints) =
+                            parameter
+                        {
+                            ip_list.extend(
+                                hints
+                                    .0
+                                    .iter()
+                                    .map(|address| net::IpAddr::V4(**address)),
+                            );
+                        }
+                    }
+                }
+            }
+        }
         if !ip_list.is_empty() {
             for ip in ip_list {
-                self.save_reverse_lookup(ip, hostname.clone()).await;
+                let ttl = rv
+                    .answers
+                    .iter()
+                    .map(|record| record.ttl)
+                    .min()
+                    .unwrap_or(0);
+                self.save_reverse_lookup(ip, hostname.clone(), ttl).await;
             }
         }
         Ok(rv)

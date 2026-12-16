@@ -79,6 +79,7 @@ async fn client_with_result(
                 c: Some(c),
                 bg_handle: Some(tokio::spawn(bg)),
                 generation: 10,
+                network_generation: crate::app::net::network_generation(),
             })),
             rebuild_lock: Default::default(),
             stream_slots: None,

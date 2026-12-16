@@ -12,7 +12,7 @@ use crate::{
             InstrumentedStreamWrapper,
         },
         dns::ThreadSafeDNSResolver,
-        net::{OutboundInterface, same_binding},
+        net::{OutboundInterface, network_generation, same_binding},
     },
     common::errors::{map_io_error, new_io_error},
     impl_default_connector,
@@ -79,7 +79,7 @@ pub struct Handler {
     opts: HandlerOptions,
     /// The tunnel and the interface it was built for. The server keeps one
     /// endpoint per peer key, so two tunnels would steal each other's replies.
-    inner: Mutex<Option<(Arc<Inner>, Option<OutboundInterface>)>>,
+    inner: Mutex<Option<(Arc<Inner>, Option<OutboundInterface>, u64)>>,
 
     connector: tokio::sync::RwLock<Option<Arc<dyn RemoteConnector>>>,
 }
@@ -111,14 +111,18 @@ impl Handler {
         sess: &Session,
     ) -> Result<Arc<Inner>, Error> {
         let mut current = self.inner.lock().await;
-        if let Some((inner, iface)) = current.as_ref()
+        if let Some((inner, iface, generation)) = current.as_ref()
+            && *generation == network_generation()
             && same_binding(iface.as_ref(), sess.iface.as_ref())
         {
             return Ok(inner.clone());
         }
         let inner = Arc::new(self.build_inner(resolver, sess).await?);
-        if let Some((old, _)) = current.replace((inner.clone(), sess.iface.clone()))
-        {
+        if let Some((old, _, _)) = current.replace((
+            inner.clone(),
+            sess.iface.clone(),
+            network_generation(),
+        )) {
             // Its sockets end with it: only one tunnel can be live.
             old.stop();
             // Not tied to this caller, which may be cancelled.

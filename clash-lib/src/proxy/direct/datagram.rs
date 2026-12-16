@@ -11,7 +11,7 @@ use std::{
     task::{Context, Poll},
     time::{Duration, Instant},
 };
-use tokio::{io::ReadBuf, net::UdpSocket, task::JoinHandle};
+use tokio::{io::ReadBuf, task::JoinHandle};
 
 const UDP_DOMAIN_MAP_TTL: Duration = Duration::from_secs(60);
 
@@ -46,7 +46,7 @@ enum SendState {
 // TODO: maybe we should use abstract datagram IO interface instead of the
 // Stream + Sink trait
 pub struct OutboundDatagramImpl {
-    inner: UdpSocket,
+    inner: crate::proxy::utils::DirectUdpSocket,
     resolver: ThreadSafeDNSResolver,
     send: SendState,
     recv_buf: Vec<u8>,
@@ -58,9 +58,12 @@ pub struct OutboundDatagramImpl {
 }
 
 impl OutboundDatagramImpl {
-    pub fn new(udp: UdpSocket, resolver: ThreadSafeDNSResolver) -> Self {
+    pub fn new(
+        udp: impl Into<crate::proxy::utils::DirectUdpSocket>,
+        resolver: ThreadSafeDNSResolver,
+    ) -> Self {
         Self {
-            inner: udp,
+            inner: udp.into(),
             resolver,
             send: SendState::Idle,
             recv_buf: vec![0u8; 65535],

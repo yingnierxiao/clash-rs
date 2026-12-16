@@ -13,7 +13,13 @@ use smoltcp::{
 use std::{collections::HashMap, net::SocketAddr, sync::Arc, time::Duration};
 use tokio::sync::mpsc;
 
+#[cfg(target_os = "ios")]
+const DEFAULT_TCP_SEND_BUFFER_SIZE: u32 = crate::hilinka_memory::BUFFER_SIZE as u32;
+#[cfg(not(target_os = "ios"))]
 const DEFAULT_TCP_SEND_BUFFER_SIZE: u32 = 256 * 1024; // 256 KiB
+#[cfg(target_os = "ios")]
+const DEFAULT_TCP_RECV_BUFFER_SIZE: u32 = crate::hilinka_memory::BUFFER_SIZE as u32;
+#[cfg(not(target_os = "ios"))]
 const DEFAULT_TCP_RECV_BUFFER_SIZE: u32 = 256 * 1024; // 256 KiB
 /// How long a new socket may wait in Listen for its SYN to be processed.
 const LISTEN_GRACE: Duration = Duration::from_secs(10);
@@ -62,11 +68,30 @@ pub(crate) struct TcpStreamHandle {
     pub(crate) peer: SocketAddr,
     /// The destination that SYN was addressed to.
     pub(crate) dst: SocketAddr,
+    // 放在最后，确保缓冲释放完成后才归还分配预算。
+    #[cfg(target_os = "ios")]
+    _memory_permit: Option<crate::hilinka_memory::Permit>,
 }
 
 impl TcpStreamHandle {
+    fn allocate(peer: SocketAddr, dst: SocketAddr) -> Option<Arc<Self>> {
+        #[cfg(target_os = "ios")]
+        {
+            let permit = crate::hilinka_memory::TCP_BUDGET.try_acquire()?;
+            let mut handle = Self::new(peer, dst);
+            handle._memory_permit = Some(permit);
+            Some(Arc::new(handle))
+        }
+        #[cfg(not(target_os = "ios"))]
+        {
+            Some(Arc::new(Self::new(peer, dst)))
+        }
+    }
+
     pub fn new(peer: SocketAddr, dst: SocketAddr) -> Self {
         Self {
+            #[cfg(target_os = "ios")]
+            _memory_permit: None,
             peer,
             dst,
             recv_buffer: LockFreeRingBuffer::new(
@@ -259,6 +284,11 @@ impl TcpListener {
                         continue;
                     }
 
+                    let Some(handle) = TcpStreamHandle::allocate(src_addr, dst_addr)
+                    else {
+                        trace!("iOS TCP memory budget reached; deferring new SYN");
+                        continue;
+                    };
                     let mut socket = new_tcp_socket();
                     if let Err(err) = socket.listen(dst_addr) {
                         error!("listen error: {err:?}");
@@ -270,8 +300,6 @@ impl TcpListener {
                     syn_tracker.insert(conn_tuple, now);
 
                     trace!("created TCP connection for {src_addr} <-> {dst_addr}");
-
-                    let handle = Arc::new(TcpStreamHandle::new(src_addr, dst_addr));
 
                     tcp_stream_emitter
                         .send(TcpStream {

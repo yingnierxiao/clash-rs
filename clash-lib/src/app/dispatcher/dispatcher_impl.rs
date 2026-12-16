@@ -163,6 +163,7 @@ impl Dispatcher {
                 .instrument(info_span!(
                     "copy_bidirectional",
                     outbound_name = outbound_name,
+                    session = %sess,
                 ))
                 .await
                 {
@@ -305,6 +306,11 @@ impl Dispatcher {
         let forward = async move {
             // Routing runs once per flow; later packets reuse the decision.
             let mut routes = RouteCache::default();
+            let mut quic_flows =
+                lru_time_cache::LruCache::with_expiry_duration_and_capacity(
+                    std::time::Duration::from_secs(90),
+                    4096,
+                );
             while let Some(mut packet) = local_r.next().await {
                 // Canonicalize IPv4-mapped IPv6 addresses (e.g. SS2022 on a
                 // dual-stack socket produces ::ffff:x.x.x.x); without this
@@ -315,11 +321,21 @@ impl Dispatcher {
                 }
                 let src_addr = packet.src_addr.clone().must_into_socket_addr();
 
+                let flow = (src_addr, packet.dst_addr.clone());
+                let hilinka_quic =
+                    if crate::hilinka_quic_initial::is_quic_initial(&packet.data) {
+                        quic_flows.insert(flow, true);
+                        true
+                    } else {
+                        quic_flows.get(&flow).copied().unwrap_or(false)
+                    };
                 let mode = *mode.read().await;
+
                 let route_key = RouteKey {
                     src_addr,
                     dst_addr: packet.dst_addr.clone(),
                     inbound_user: packet.inbound_user.clone(),
+                    hilinka_quic,
                 };
                 // Resolved on every packet: a fake IP can be reassigned to
                 // another domain while a flow is cached.
@@ -337,6 +353,7 @@ impl Dispatcher {
                         &router,
                         &resolver,
                         proxy.as_deref(),
+                        hilinka_quic,
                     )
                     .await;
                     routes.insert(route_key.clone(), route);
@@ -455,8 +472,14 @@ async fn route_session<'a>(
             ),
         }
     }
-    // Sessions from the proxy listeners carry no interface: in TUN mode
-    // their outbound traffic would otherwise enter the TUN again.
+    // Android 的 VPN 底层网络由 VpnService 动态更新；TUN 建立时写入的旧接口
+    // 在切网后会过期。每次分流都跟随当前物理出口，使 Hysteria2 等按接口缓存
+    // 的连接迁移到新网络。
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        sess.iface = DEFAULT_OUTBOUND_INTERFACE.read().await.clone();
+    }
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     if sess.iface.is_none() {
         sess.iface = DEFAULT_OUTBOUND_INTERFACE.read().await.clone();
     }
@@ -497,6 +520,7 @@ async fn route_udp_flow(
     router: &ArcRouter,
     resolver: &ThreadSafeDNSResolver,
     proxy: Option<&str>,
+    hilinka_quic: bool,
 ) -> CachedRoute {
     let mut sess = base.clone();
     if let crate::session::SocksAddr::Ip(addr) = &packet.dst_addr {
@@ -524,6 +548,7 @@ async fn route_udp_flow(
         .to_canonical();
     sess.destination = dest.clone();
     sess.inbound_user = packet.inbound_user.clone();
+    sess.hilinka_quic = hilinka_quic;
 
     let (outbound_name, rule) = route_session(&mut sess, mode, router, proxy).await;
     let rule = rule.and_then(|rule| router.rule_index(rule));
@@ -707,7 +732,10 @@ async fn reverse_lookup(
                         }
                     }
                 } else {
-                    (*socket_addr).into()
+                    match resolver.cached_for(ip).await {
+                        Some(host) => SocksAddr::Domain(host, socket_addr.port()),
+                        None => (*socket_addr).into(),
+                    }
                 }
             } else {
                 trace!("looking up resolve cache ip: {}", socket_addr.ip());
@@ -791,6 +819,7 @@ impl Activity {
 /// Identifies a UDP flow within an inbound session.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct RouteKey {
+    hilinka_quic: bool,
     src_addr: SocketAddr,
     dst_addr: SocksAddr,
     inbound_user: Option<String>,
@@ -1339,6 +1368,7 @@ mod tests {
 
     fn route_key(port: u16) -> RouteKey {
         RouteKey {
+            hilinka_quic: false,
             src_addr: src(),
             dst_addr: SocketAddr::new([1, 1, 1, 1].into(), port).into(),
             inbound_user: None,

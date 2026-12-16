@@ -60,6 +60,9 @@ pub type ThreadSafeDNSResolver = Arc<dyn ClashResolver>;
 #[cfg_attr(test, automock)]
 #[async_trait]
 pub trait ClashResolver: Sync + Send {
+    fn hilinka_fake_ip_for(&self, _host: &str) -> bool {
+        true
+    }
     async fn resolve(
         &self,
         host: &str,

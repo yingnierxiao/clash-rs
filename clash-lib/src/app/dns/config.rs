@@ -125,6 +125,7 @@ pub struct Config {
     pub edns_client_subnet: Option<EdnsClientSubnet>,
     pub fw_mark: Option<SocketMark>,
     pub respect_rules: bool,
+    pub hilinka_policy: Option<Arc<crate::hilinka_policy::Policy>>,
 }
 
 impl Config {
@@ -594,6 +595,15 @@ impl TryFrom<&crate::config::def::Config> for Config {
             nameserver_policy,
             edns_client_subnet,
             respect_rules: dc.respect_rules,
+            hilinka_policy: dc
+                .hilinka_policy
+                .as_ref()
+                .map(|path| {
+                    crate::hilinka_policy::Policy::load(std::path::Path::new(path))
+                        .map(Arc::new)
+                        .map_err(Error::Other)
+                })
+                .transpose()?,
         })
     }
 }

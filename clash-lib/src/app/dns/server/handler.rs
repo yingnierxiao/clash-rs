@@ -30,7 +30,9 @@ pub async fn exchange_with_resolver<'a>(
             return Ok(build_dns_response_message(req, true, false));
         }
     }
-    let fake = enhanced && resolver.fake_ip_enabled();
+    let fake = enhanced
+        && resolver.fake_ip_enabled()
+        && resolver.hilinka_fake_ip_for(&query.name().to_ascii());
     if fake
         && query.query_type() == RecordType::AAAA
         && let Some(response) = resolver.fake_ip_ipv6_response(req).await

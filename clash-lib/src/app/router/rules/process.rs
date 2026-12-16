@@ -19,29 +19,8 @@ impl std::fmt::Display for Process {
 
 /// Finds the process that owns the session's socket.
 pub fn find_process(sess: &Session) -> Option<Arc<str>> {
-    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
-    {
-        use crate::session::Network;
-
-        sock2proc::find_process_name(
-            Some(sess.source),
-            sess.destination.clone().try_into_socket_addr(),
-            match sess.network {
-                Network::Tcp => sock2proc::NetworkProtocol::TCP,
-                Network::Udp => sock2proc::NetworkProtocol::UDP,
-            },
-        )
-        .map(Into::into)
-    }
-    #[cfg(not(any(
-        target_os = "linux",
-        target_os = "macos",
-        target_os = "windows"
-    )))]
-    {
-        tracing::info!("PROCESS-NAME not supported on this platform: {}", sess);
-        None
-    }
+    let _ = sess;
+    None
 }
 
 impl RuleMatcher for Process {

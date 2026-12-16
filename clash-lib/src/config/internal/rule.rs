@@ -52,6 +52,9 @@ pub struct RuleType {
 
 #[derive(Clone)]
 pub enum RuleKind {
+    HilinkaQuic {
+        target: String,
+    },
     Domain {
         domain: String,
         target: String,
@@ -224,6 +227,7 @@ impl RuleType {
             | RuleKind::RuleSet { target, .. }
             | RuleKind::Match { target, .. }
             | RuleKind::Network { target, .. }
+            | RuleKind::HilinkaQuic { target }
             | RuleKind::Composite { target, .. } => target,
         }
     }
@@ -268,6 +272,7 @@ impl Display for RuleType {
             RuleKind::ProcessPath { .. } => write!(f, "PROCESS-PATH"),
             RuleKind::RuleSet { .. } => write!(f, "RULE-SET"),
             RuleKind::Match { .. } => write!(f, "MATCH"),
+            RuleKind::HilinkaQuic { .. } => write!(f, "PROTOCOL"),
             RuleKind::Network { .. } => write!(f, "NETWORK"),
             RuleKind::Composite { .. } => write!(f, "COMPOSITE"),
         }?;
@@ -360,14 +365,10 @@ impl RuleType {
                     target: target.to_string(),
                 })
             }
-            "PROCESS-NAME" => Ok(RuleKind::ProcessName {
-                process_name: payload.to_string(),
-                target: target.to_string(),
-            }),
-            "PROCESS-PATH" => Ok(RuleKind::ProcessPath {
-                process_path: payload.to_string(),
-                target: target.to_string(),
-            }),
+            "PROCESS-NAME" | "PROCESS-PATH" => Err(Error::InvalidConfig(
+                "process-owner matching is excluded from this licensed build"
+                    .to_owned(),
+            )),
             "RULE-SET" => Ok(RuleKind::RuleSet {
                 rule_set: payload.to_string(),
                 target: target.to_string(),
@@ -375,6 +376,11 @@ impl RuleType {
             "MATCH" => Ok(RuleKind::Match {
                 target: target.to_string(),
             }),
+            "PROTOCOL" if payload.eq_ignore_ascii_case("quic") => {
+                Ok(RuleKind::HilinkaQuic {
+                    target: target.to_owned(),
+                })
+            }
             "NETWORK" => {
                 let network = match payload {
                     "TCP" | "tcp" => crate::session::Network::Tcp,

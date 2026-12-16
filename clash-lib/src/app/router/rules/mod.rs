@@ -12,6 +12,7 @@ pub mod domain_suffix;
 pub mod final_;
 pub mod geodata;
 pub mod geoip;
+pub mod hilinka_quic;
 pub mod in_type;
 pub mod in_user;
 pub mod ipcidr;

@@ -199,13 +199,18 @@ impl NetworkWatch {
         if rebound {
             info!("network changed, outbound interface is now {next}");
             // Same lock order as publishing at activation: the handle, then
-            // the process default.
+            // the process default. Bump the generation before releasing the
+            // interface lock so new sessions never reuse old QUIC caches.
             let mut iface = self.iface.write().await;
             *iface = Some(next.clone());
             *self.process_default.write().await = Some(next);
+            #[cfg(not(test))]
+            crate::app::net::bump_network_generation();
             drop(iface);
         } else {
             info!("network changed on outbound interface {}", next.name);
+            #[cfg(not(test))]
+            crate::app::net::bump_network_generation();
         }
 
         // A DNS client in the middle of reconnecting holds its lock for

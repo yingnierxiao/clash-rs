@@ -1,9 +1,12 @@
 use std::{
     fs::{self, metadata},
-    path::{Path, PathBuf},
+    path::Path,
     sync::Arc,
     time::{Duration, SystemTime},
 };
+
+#[cfg(not(target_os = "ios"))]
+use std::path::PathBuf;
 
 use chrono::{DateTime, Utc};
 use futures::future::BoxFuture;
@@ -280,6 +283,12 @@ where
     /// editors that replace the inode — vim, VS Code, `sed -i` — keep working,
     /// filtering events down to the target file name. No-op for non-`File`
     /// vehicles.
+    #[cfg(target_os = "ios")]
+    pub async fn start_watch(&self) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    #[cfg(not(target_os = "ios"))]
     pub async fn start_watch(&self) -> anyhow::Result<()> {
         use notify::{EventKind, RecursiveMode, Watcher, recommended_watcher};
 

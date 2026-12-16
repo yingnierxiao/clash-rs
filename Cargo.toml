@@ -24,7 +24,7 @@ codegen-units = 1
 lto = "fat"
 strip = "symbols"
 debug = 0
-panic = "abort"
+panic = "unwind"
 
 [profile.detailed-release]
 inherits = "release"

@@ -23,6 +23,17 @@ pub type SharedOutboundInterface =
 pub static DEFAULT_OUTBOUND_INTERFACE: LazyLock<SharedOutboundInterface> =
     LazyLock::new(Default::default);
 
+static NETWORK_GENERATION: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+pub fn network_generation() -> u64 {
+    NETWORK_GENERATION.load(std::sync::atomic::Ordering::Acquire)
+}
+
+pub fn bump_network_generation() -> u64 {
+    NETWORK_GENERATION.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1
+}
+
 /// How the TUN outbound interface is chosen, kept so it can be chosen again
 /// after the network changes.
 #[derive(Debug, Clone)]
@@ -200,8 +211,9 @@ fn same_interface(
 }
 
 /// What a proxy keeps per outbound interface, such as its connection: rules
-/// can send one proxy through several interfaces.
-pub struct PerBinding<T>(Vec<(Option<OutboundInterface>, T)>);
+/// can send one proxy through several interfaces. Entries from an older
+/// network generation are never reused after a mobile network switch.
+pub struct PerBinding<T>(Vec<(Option<OutboundInterface>, u64, T)>);
 
 impl<T> Default for PerBinding<T> {
     fn default() -> Self {
@@ -211,35 +223,55 @@ impl<T> Default for PerBinding<T> {
 
 impl<T> PerBinding<T> {
     pub fn get(&self, iface: Option<&OutboundInterface>) -> Option<&T> {
+        self.get_at(iface, network_generation())
+    }
+
+    fn get_at(
+        &self,
+        iface: Option<&OutboundInterface>,
+        generation: u64,
+    ) -> Option<&T> {
         self.0
             .iter()
-            .find(|(bound, _)| same_interface(bound.as_ref(), iface))
-            .map(|(_, value)| value)
+            .find(|(bound, bound_generation, _)| {
+                *bound_generation == generation
+                    && same_interface(bound.as_ref(), iface)
+            })
+            .map(|(_, _, value)| value)
     }
 
     /// Keeps `value` for `iface`. Returns what it replaces, and what was kept
     /// for interfaces that are gone now, for the caller to close.
     pub fn insert(&mut self, iface: Option<OutboundInterface>, value: T) -> Vec<T> {
+        self.insert_at(iface, value, network_generation())
+    }
+
+    fn insert_at(
+        &mut self,
+        iface: Option<OutboundInterface>,
+        value: T,
+        generation: u64,
+    ) -> Vec<T> {
         // When listing interfaces fails, nothing is taken for gone.
         let present: Option<Vec<(u32, String)>> = NetworkInterface::show()
             .ok()
             .map(|all| all.into_iter().map(|i| (i.index, i.name)).collect());
-        let (retired, kept) =
-            std::mem::take(&mut self.0)
-                .into_iter()
-                .partition(|(bound, _)| {
-                    same_interface(bound.as_ref(), iface.as_ref())
-                        || bound.as_ref().zip(present.as_ref()).is_some_and(
-                            |(bound, present)| {
-                                !present.iter().any(|(index, name)| {
-                                    *index == bound.index && *name == bound.name
-                                })
-                            },
-                        )
-                });
+        let (retired, kept) = std::mem::take(&mut self.0).into_iter().partition(
+            |(bound, bound_generation, _)| {
+                *bound_generation != generation
+                    || same_interface(bound.as_ref(), iface.as_ref())
+                    || bound.as_ref().zip(present.as_ref()).is_some_and(
+                        |(bound, present)| {
+                            !present.iter().any(|(index, name)| {
+                                *index == bound.index && *name == bound.name
+                            })
+                        },
+                    )
+            },
+        );
         self.0 = kept;
-        self.0.push((iface, value));
-        retired.into_iter().map(|(_, value)| value).collect()
+        self.0.push((iface, generation, value));
+        retired.into_iter().map(|(_, _, value)| value).collect()
     }
 }
 
@@ -282,6 +314,48 @@ pub fn get_interface_by_name(name: &str) -> Option<OutboundInterface> {
     Some(outbound)
 }
 
+#[cfg(target_os = "windows")]
+fn windows_interface_rank(name: &str, priority: &[&str]) -> (u8, usize) {
+    let normalized = name.to_ascii_lowercase();
+    let is_virtual = normalized.contains("vethernet")
+        || normalized.contains("wsl")
+        || normalized.contains("hyper-v")
+        || normalized.contains("vmware")
+        || normalized.contains("npcap")
+        || normalized.contains("virtual");
+    if is_virtual {
+        return (1, usize::MAX);
+    }
+    (
+        0,
+        priority
+            .iter()
+            .position(|pattern| name.contains(pattern))
+            .unwrap_or(usize::MAX),
+    )
+}
+
+#[cfg(all(test, target_os = "windows"))]
+mod windows_interface_tests {
+    use super::windows_interface_rank;
+
+    #[test]
+    fn physical_lan_interface_precedes_wsl_and_hyper_v() {
+        let priority = [
+            "Ethernet",
+            "以太网",
+            "Wi-Fi",
+            "WLAN",
+            "无线网络",
+            "Tailscale",
+        ];
+        let ethernet = windows_interface_rank("以太网", &priority);
+        let wsl =
+            windows_interface_rank("vEthernet (WSL (Hyper-V firewall))", &priority);
+        assert!(ethernet < wsl);
+    }
+}
+
 pub fn get_outbound_interface() -> Option<OutboundInterface> {
     let now = std::time::Instant::now();
 
@@ -313,7 +387,14 @@ pub fn get_outbound_interface() -> Option<OutboundInterface> {
             "rmnet", // Android mobile data interface
         ]
     } else if cfg!(target_os = "windows") {
-        &["Ethernet", "Wi-Fi", "Tailscale"]
+        &[
+            "Ethernet",
+            "以太网",
+            "Wi-Fi",
+            "WLAN",
+            "无线网络",
+            "Tailscale",
+        ]
     } else if cfg!(target_os = "linux") {
         &["eth", "wlp", "en", "Tailscale"]
     } else if cfg!(target_os = "macos") {
@@ -323,6 +404,14 @@ pub fn get_outbound_interface() -> Option<OutboundInterface> {
     };
 
     all_outbounds.sort_by(|left, right| {
+        #[cfg(target_os = "windows")]
+        {
+            let left_rank = windows_interface_rank(&left.name, priority);
+            let right_rank = windows_interface_rank(&right.name, priority);
+            if left_rank != right_rank {
+                return left_rank.cmp(&right_rank);
+            }
+        }
         match (left.addr_v6, right.addr_v6) {
             (Some(_), None) => return std::cmp::Ordering::Less,
             (None, Some(_)) => return std::cmp::Ordering::Greater,
@@ -430,6 +519,18 @@ mod tests {
         let renumbered = iface("192.0.2.20", Some("2001:db8::20"));
         assert!(current.same_binding(&renumbered));
         assert!(!current.same_binding(&iface("192.0.2.10", None)));
+    }
+
+    #[test]
+    fn network_generation_retires_previous_proxy_bindings() {
+        use super::PerBinding;
+        let lo = local_interface();
+        let mut cache = PerBinding::default();
+        assert!(cache.insert_at(Some(lo.clone()), "old", 7).is_empty());
+        assert_eq!(cache.get_at(Some(&lo), 7), Some(&"old"));
+        assert_eq!(cache.get_at(Some(&lo), 8), None);
+        assert_eq!(cache.insert_at(Some(lo.clone()), "new", 8), ["old"]);
+        assert_eq!(cache.get_at(Some(&lo), 8), Some(&"new"));
     }
 
     #[test]

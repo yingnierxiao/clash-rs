@@ -10,8 +10,8 @@ use crate::{
         inbound::manager::InboundManager,
         logging::{self, LogEvent},
         net::{
-            InterfaceSelection, OutboundInterface, SharedOutboundInterface,
-            set_net_config,
+            DEFAULT_OUTBOUND_INTERFACE, InterfaceSelection, OutboundInterface,
+            SharedOutboundInterface, set_net_config,
         },
         outbound::manager::OutboundManager,
         profile,
@@ -38,6 +38,15 @@ use tracing::{debug, error, info, warn};
 
 pub mod app;
 pub mod config;
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+mod hilinka_desktop_quic;
+#[cfg(target_os = "ios")]
+mod hilinka_ios_quic;
+pub mod hilinka_ios_rules;
+pub mod hilinka_platform;
+pub mod hilinka_policy;
+mod hilinka_quic_initial;
+pub mod hilinka_tun_guard;
 
 mod common;
 mod proxy;
@@ -868,7 +877,7 @@ async fn create_components(
         pending_country_mmdb.clone(),
         outbound_registry.clone(),
         rule_dispatch.clone(),
-        Some(default_interface.clone()),
+        Some(DEFAULT_OUTBOUND_INTERFACE.clone()),
     )
     .await;
 
@@ -893,7 +902,7 @@ async fn create_components(
                 dns_resolver.clone(),
                 config.general.routing_mask,
                 config.general.unified_delay,
-                default_interface.clone(),
+                DEFAULT_OUTBOUND_INTERFACE.clone(),
             ),
             outbound_registry.clone(),
         )

@@ -3,8 +3,10 @@ use crate::app::net::{OutboundInterface, SocketMark};
 
 use futures::{StreamExt, io, stream::FuturesUnordered};
 use socket2::TcpKeepalive;
+#[cfg(any(windows, test))]
+use std::net::Ipv4Addr;
 use std::{
-    net::{Ipv4Addr, Ipv6Addr, SocketAddr},
+    net::{Ipv6Addr, SocketAddr},
     time::Duration,
 };
 use tokio::{
@@ -101,6 +103,7 @@ pub async fn new_tcp_stream(
 ) -> std::io::Result<TcpStream> {
     let family = socket2::Domain::for_address(endpoint);
     let socket = socket2::Socket::new(family, socket2::Type::STREAM, None)?;
+    crate::hilinka_platform::protect(&socket)?;
     debug!("created tcp socket");
 
     if let Some(iface) =
@@ -335,6 +338,7 @@ pub fn new_udp_socket_blocking(
             socket2::Domain::IPV4,
         ),
     };
+    crate::hilinka_platform::protect(&socket)?;
     debug!("created udp socket");
 
     let bind_iface =
@@ -431,42 +435,8 @@ pub fn try_create_dualstack_socket(
 pub fn new_dual_stack_udp_socket(
     iface: Option<&OutboundInterface>,
     so_mark: Option<SocketMark>,
-) -> std::io::Result<UdpSocket> {
-    let dual_stack = SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0));
-    let ipv4_only = SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0));
-
-    let (socket, bind_addr) =
-        match try_create_dualstack_socket(dual_stack, socket2::Type::DGRAM) {
-            Ok((s, true)) => (s, dual_stack),
-            Ok((_, false)) | Err(_) => (
-                socket2::Socket::new(
-                    socket2::Domain::IPV4,
-                    socket2::Type::DGRAM,
-                    None,
-                )?,
-                ipv4_only,
-            ),
-        };
-
-    if let Some(iface) = iface {
-        let family = socket2::Domain::for_address(bind_addr);
-        must_bind_socket_on_interface(&socket, iface, family).inspect_err(|x| {
-            error!("failed to bind socket to interface: {}", x);
-        })?;
-    }
-    // must_bind_socket_on_interface only sets a socket option (SO_BINDTODEVICE
-    // / IP_BOUND_IF / IPV6_UNICAST_IF); it does not assign a local port.
-    // Always bind explicitly so the socket has a valid local address on all
-    // platforms — required on Windows to avoid WSAEINVAL (10022) from sendto.
-    socket.bind(&bind_addr.into())?;
-
-    if let Some(mark) = so_mark {
-        mark.apply_to(&socket)?;
-    }
-
-    socket.set_broadcast(true)?;
-    socket.set_nonblocking(true)?;
-    UdpSocket::from_std(socket.into())
+) -> std::io::Result<super::DirectUdpSocket> {
+    super::DirectUdpSocket::new(iface, so_mark)
 }
 
 pub fn try_create_dualstack_tcplistener(

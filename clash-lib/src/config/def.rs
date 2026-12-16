@@ -756,6 +756,7 @@ pub enum DNSListen {
 #[serde(rename_all = "kebab-case", default)]
 #[educe(Default)]
 pub struct DNS {
+    pub hilinka_policy: Option<String>,
     /// When disabled, system DNS config will be used
     /// All other DNS related options will only be used when this is enabled
     pub enable: bool,

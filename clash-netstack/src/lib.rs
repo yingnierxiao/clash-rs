@@ -1,5 +1,7 @@
 mod debug;
 mod device;
+#[cfg(target_os = "ios")]
+mod hilinka_memory;
 mod packet;
 mod ring_buffer;
 mod stack;

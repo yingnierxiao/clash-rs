@@ -17,6 +17,15 @@ English | [简体中文](README.zh_CN.md)
 
 </div>
 
+## HiLinka fork integration
+
+本仓库是 HiLinka 使用的 clash-rs 源码 fork。HiLinka 对核心、DNS、QUIC、TUN、平台的改动必须直接提交并维护在本仓库的分支中，由 `yingnierxiao/vpn` 的 `runtime/macos/clash-rs/release.json` 锁定具体提交。
+
+- 不再通过外部 `patch-source.py` 修改上游源码；核心修复应在本仓库审查、测试并提交。
+- `yingnierxiao/vpn` 只保留跨端 FFI、配置编译、桥接服务和打包脚本。`.local-tools/clash-rs-integrated` 是构建复制目录，不是修改入口。
+- 合并上游新版本时，在独立分支完成合并和冲突处理，验证 macOS、Windows、Linux、Android、iOS 后再更新 VPN 仓库的锁定提交。
+- 移动端网络切换使用网络代际原位更新出站接口，并失效 DNS、Hysteria2、ShadowQUIC、TUIC 与 WireGuard 的旧网络连接；不通过整份配置 reload 重建核心。
+
 ## 📚 Documentation
 
 Full user documentation — including features, supported platforms, installation, CLI flags, protocol support, and configuration reference — is hosted at **[docs.watfaq.com/clash](https://docs.watfaq.com/clash/)**:

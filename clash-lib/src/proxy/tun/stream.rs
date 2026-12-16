@@ -14,7 +14,16 @@ pub(crate) async fn handle_inbound_stream(
     dispatcher: Arc<Dispatcher>,
     interface: Option<OutboundInterface>,
     so_mark: Option<SocketMark>,
+    gateway: ipnet::Ipv4Net,
+    gateway_v6: Option<ipnet::Ipv6Net>,
 ) {
+    if !crate::hilinka_tun_guard::forwardable(
+        stream.remote_addr().ip(),
+        gateway,
+        gateway_v6,
+    ) {
+        return;
+    }
     let sess = Session {
         network: Network::Tcp,
         typ: Type::Tun,

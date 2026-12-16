@@ -136,7 +136,7 @@ impl TunDnsHijack {
     }
 
     #[cfg(any(feature = "tun", test))]
-    pub(crate) fn matches(&self, destination: SocketAddr, network: Network) -> bool {
+    pub fn matches(&self, destination: SocketAddr, network: Network) -> bool {
         match self {
             Self::Disabled => false,
             Self::Udp53 => network == Network::Udp && destination.port() == 53,

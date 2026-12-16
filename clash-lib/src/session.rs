@@ -12,7 +12,7 @@ use std::{
 };
 use tokio::io::{AsyncRead, AsyncReadExt};
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 pub enum SocksAddr {
     Ip(SocketAddr),
     Domain(String, u16),
@@ -475,6 +475,7 @@ pub struct Session {
     /// Set by the Shadowsocks inbound before dispatch; used for per-user
     /// traffic attribution.
     pub inbound_user: Option<String>,
+    pub hilinka_quic: bool,
     /// Set by the router when a rule needs it.
     #[serde(skip)]
     pub process: Option<std::sync::Arc<str>>,
@@ -530,6 +531,7 @@ impl Default for Session {
             asn: None,
             traffic_stats: None,
             inbound_user: None,
+            hilinka_quic: false,
             process: None,
         }
     }
@@ -580,6 +582,7 @@ impl Clone for Session {
             asn: self.asn.clone(),
             traffic_stats: self.traffic_stats.clone(),
             inbound_user: self.inbound_user.clone(),
+            hilinka_quic: self.hilinka_quic,
             process: self.process.clone(),
         }
     }

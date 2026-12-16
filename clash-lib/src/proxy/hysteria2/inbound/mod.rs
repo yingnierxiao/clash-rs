@@ -417,6 +417,7 @@ async fn handle_tcp_stream(
     fw_mark: Option<SocketMark>,
     inbound_user: Option<String>,
 ) {
+    let stream_id = send.id();
     // Parse the Hysteria2 TCP request from the client
     let mut framed_recv = FramedRead::new(recv, Hy2TcpReqCodec);
     let req = match framed_recv.next().await {
@@ -441,7 +442,8 @@ async fn handle_tcp_stream(
     }
 
     debug!(
-        "hysteria2 inbound TCP: src={src_addr} dest={dest} user={inbound_user:?}"
+        stream_id = ?stream_id,
+        "hysteria2 inbound TCP stream opened: src={src_addr} dest={dest} user={inbound_user:?}"
     );
 
     // Recombine send + recv into a stream for the dispatcher. `into_parts`

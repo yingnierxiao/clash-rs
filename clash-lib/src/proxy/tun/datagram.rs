@@ -21,6 +21,8 @@ pub(crate) async fn handle_inbound_datagram(
     interface: Option<OutboundInterface>,
     so_mark: Option<SocketMark>,
     dns_hijack: TunDnsHijack,
+    gateway: ipnet::Ipv4Net,
+    gateway_v6: Option<ipnet::Ipv6Net>,
 ) {
     let (mut reader, mut writer) = socket.split();
     let dns_writer = writer.clone();
@@ -85,6 +87,13 @@ pub(crate) async fn handle_inbound_datagram(
                 continue;
             }
 
+            if !crate::hilinka_tun_guard::forwardable(
+                remote_addr.ip(),
+                gateway,
+                gateway_v6,
+            ) {
+                continue;
+            }
             let pkt = UdpPacket {
                 data: data.data().into(),
                 src_addr: local_addr.into(),
@@ -133,6 +142,8 @@ mod tests {
             None,
             None,
             TunDnsHijack::Udp53,
+            "198.18.0.1/30".parse().unwrap(),
+            None,
         ));
         assert!(futures::poll!(&mut handler).is_pending());
         drop(handler);

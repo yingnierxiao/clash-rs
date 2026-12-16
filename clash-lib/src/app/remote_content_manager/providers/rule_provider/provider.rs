@@ -77,10 +77,15 @@ pub enum RuleContent {
     Classical(Box<FastClassicalRules>),
 }
 
+#[cfg(target_os = "ios")]
+type ProviderSuffixIndex = crate::hilinka_ios_rules::DomainSuffixIndex;
+#[cfg(not(target_os = "ios"))]
+type ProviderSuffixIndex = crate::common::domain_trie::DomainSuffixTrie<()>;
+
 pub struct FastClassicalRules {
     raw_rules: Vec<String>,
     exact_domains: std::collections::HashSet<String>,
-    domain_suffix_trie: crate::common::domain_trie::DomainSuffixTrie<()>,
+    domain_suffix_trie: ProviderSuffixIndex,
     domain_keywords_ac: Option<aho_corasick::AhoCorasick>,
     ip_cidr: CidrTrie,
     other_rules: Vec<Box<dyn RuleMatcher>>,
@@ -98,7 +103,7 @@ impl FastClassicalRules {
         Self {
             raw_rules: Vec::new(),
             exact_domains: std::collections::HashSet::new(),
-            domain_suffix_trie: crate::common::domain_trie::DomainSuffixTrie::new(),
+            domain_suffix_trie: ProviderSuffixIndex::new(),
             domain_keywords_ac: None,
             ip_cidr: CidrTrie::new(),
             other_rules: Vec::new(),
@@ -528,7 +533,7 @@ fn make_classical_rules(
 ) -> Result<FastClassicalRules, Error> {
     let mut raw_rules = Vec::new();
     let mut exact_domains = std::collections::HashSet::new();
-    let mut domain_suffix_trie = crate::common::domain_trie::DomainSuffixTrie::new();
+    let mut domain_suffix_trie = ProviderSuffixIndex::new();
     let mut keywords = Vec::new();
     let mut ip_cidr = CidrTrie::new();
     let mut other_rules = Vec::new();
@@ -592,6 +597,8 @@ fn make_classical_rules(
         None
     };
 
+    #[cfg(target_os = "ios")]
+    domain_suffix_trie.finish();
     Ok(FastClassicalRules {
         find_process: other_rules.iter().any(|r| r.should_find_process()),
         raw_rules,
