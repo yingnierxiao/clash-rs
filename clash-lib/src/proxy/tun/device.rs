@@ -300,7 +300,9 @@ mod desktop {
         #[cfg(windows)]
         super::wait_for_pending_removal(name).await?;
 
-        if interface_exists(name).unwrap_or_default() {
+        let interface_present =
+            interface_exists_result(name, interface_exists(name))?;
+        if interface_present {
             info!("tun device {} already exists, using it.", name);
             match builder(cfg, dev, false).build_async() {
                 Ok(device) => {
@@ -430,6 +432,17 @@ mod desktop {
             .map_err(|e| e.to_string())
     }
 
+    fn interface_exists_result(
+        name: &str,
+        result: Result<bool, String>,
+    ) -> Result<bool, Error> {
+        result.map_err(|e| {
+            Error::Operation(format!(
+                "cannot enumerate network interfaces while checking TUN {name}: {e}"
+            ))
+        })
+    }
+
     /// A freshly created interface may not be listed by the OS right away;
     /// routes can only be added once it is.
     async fn wait_until_visible(name: &str) -> Result<(), Error> {
@@ -501,6 +514,23 @@ mod desktop {
         }
 
         fn keep(self) {}
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::interface_exists_result;
+
+        #[test]
+        fn interface_enumeration_errors_are_not_treated_as_missing() {
+            assert!(interface_exists_result("test-tun", Ok(true)).unwrap());
+            assert!(!interface_exists_result("test-tun", Ok(false)).unwrap());
+            let error = interface_exists_result(
+                "test-tun",
+                Err("enumeration failed".into()),
+            )
+            .unwrap_err();
+            assert!(error.to_string().contains("enumeration failed"));
+        }
     }
 }
 
