@@ -535,6 +535,9 @@ impl EnhancedResolver {
 
     #[instrument(skip_all, level = "trace")]
     async fn exchange(&self, message: &op::Message) -> anyhow::Result<op::Message> {
+        if let Some(response) = crate::hilinka_mesh_dns::response(message) {
+            return Ok(response);
+        }
         let q = message
             .queries
             .first()
@@ -671,6 +674,9 @@ impl EnhancedResolver {
     }
 
     fn fake_dns_for(&self, host: &str) -> Option<&FakeDns> {
+        if crate::hilinka_mesh_dns::is_mesh_name(host) {
+            return None;
+        }
         self.fake_dns.as_ref().filter(|pool| {
             !self.is_proxy_server_domain(host)
                 && self
@@ -851,6 +857,9 @@ impl EnhancedResolver {
 #[async_trait]
 impl ClashResolver for EnhancedResolver {
     fn hilinka_fake_ip_for(&self, host: &str) -> bool {
+        if crate::hilinka_mesh_dns::is_mesh_name(host) {
+            return false;
+        }
         self.hilinka_policy.as_ref().is_none_or(|policy| {
             policy.select(host, 1) == crate::hilinka_policy::Group::Fake
         })
@@ -895,6 +904,12 @@ impl ClashResolver for EnhancedResolver {
         host: &str,
         enhanced: bool,
     ) -> anyhow::Result<Option<net::Ipv4Addr>> {
+        if let Some(address) = crate::hilinka_mesh_dns::lookup(host) {
+            return Ok(address.and_then(|ip| match ip {
+                net::IpAddr::V4(ip) => Some(ip),
+                _ => None,
+            }));
+        }
         if enhanced && let Some(v) = self.hosts_entry(host) {
             return Ok(v.get_data().and_then(|v| match v {
                 net::IpAddr::V4(v4) => Some(*v4),
@@ -928,6 +943,12 @@ impl ClashResolver for EnhancedResolver {
         host: &str,
         enhanced: bool,
     ) -> anyhow::Result<Option<net::Ipv6Addr>> {
+        if let Some(address) = crate::hilinka_mesh_dns::lookup(host) {
+            return Ok(address.and_then(|ip| match ip {
+                net::IpAddr::V6(ip) => Some(ip),
+                _ => None,
+            }));
+        }
         if let Some(std::net::IpAddr::V6(ip)) = parse_ip_literal(host) {
             return Ok(Some(ip));
         }
@@ -1098,6 +1119,9 @@ impl ClashResolver for EnhancedResolver {
         &self,
         request: &op::Message,
     ) -> Option<op::Message> {
+        if let Some(response) = crate::hilinka_mesh_dns::response(request) {
+            return Some(response);
+        }
         let pool = self.fake_dns.as_ref()?;
         let query = request.queries.first()?;
         let fqdn = query.name().to_ascii();
