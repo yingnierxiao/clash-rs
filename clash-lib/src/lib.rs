@@ -43,6 +43,7 @@ mod hilinka_desktop_quic;
 #[cfg(target_os = "ios")]
 mod hilinka_ios_quic;
 pub mod hilinka_ios_rules;
+pub mod hilinka_mesh_dns;
 pub mod hilinka_platform;
 pub mod hilinka_policy;
 mod hilinka_quic_initial;

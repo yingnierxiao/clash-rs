@@ -202,7 +202,10 @@ async fn doh_deadline_includes_waiting_for_rebuild_lock() {
     )
     .await
     .expect("DoH query exceeded its total timeout while waiting for a connection");
-    assert!(result.unwrap_err().to_string().contains("timed out"));
+    let detail = result.unwrap_err().to_string();
+    assert!(detail.contains("timed out"), "{detail}");
+    assert!(detail.contains("phase=connection"), "{detail}");
+    assert!(detail.contains("outbound=doh-test"), "{detail}");
     assert!(started.elapsed() >= Duration::from_secs(5));
     assert_eq!(sent.load(Ordering::Relaxed), 0);
 }

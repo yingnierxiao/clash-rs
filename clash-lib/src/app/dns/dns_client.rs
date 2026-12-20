@@ -685,12 +685,18 @@ impl DnsClient {
         }
     }
 
-    async fn exchange_inner(&self, msg: &Message) -> anyhow::Result<Message> {
+    async fn exchange_inner(
+        &self,
+        msg: &Message,
+        phase: &mut &'static str,
+    ) -> anyhow::Result<Message> {
+        *phase = "stream_slot";
         let _permit = match &self.stream_slots {
             Some(slots) => Some(slots.acquire().await?),
             None => None,
         };
         for attempt in 0..=1 {
+            *phase = "connection";
             let (client, generation) = self.connection().await?;
             let mut outbound = msg.clone();
             self.apply_edns_client_subnet(&mut outbound);
@@ -698,6 +704,7 @@ impl DnsClient {
                 outbound.metadata.id = rand::random();
             }
             let req = DnsRequest::new(outbound, DnsRequestOptions::default());
+            *phase = "response";
             match client.send(req).first_answer().await {
                 Ok(response) => return Ok(response.into_message()),
                 Err(NetError::RequestNotSent(cause))
@@ -1053,23 +1060,31 @@ impl Client for DnsClient {
                 message: msg,
                 completed: false,
             });
+        let mut phase = "starting";
+        let started = std::time::Instant::now();
         let result = async {
             if self.net == DNSNetMode::DoH {
                 tokio::time::timeout(
                     Duration::from_secs(5),
-                    self.exchange_inner(msg),
+                    self.exchange_inner(msg, &mut phase),
                 )
                 .await
                 .map_err(|_| Error::DNSError(NetError::Timeout.to_string()))?
             } else {
-                self.exchange_inner(msg).await
+                self.exchange_inner(msg, &mut phase).await
             }
         }
         .await;
         if let Some(trace) = &mut trace {
             trace.completed = true;
         }
-        result
+        result.map_err(|error: anyhow::Error| {
+            let context = format!(
+                "DNS upstream exchange failed phase={phase} upstream={} outbound={} elapsed_ms={}: {error}",
+                self.id(), self.proxy.name(), started.elapsed().as_millis()
+            );
+            error.context(context)
+        })
     }
 }
 
