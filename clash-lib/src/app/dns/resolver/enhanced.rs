@@ -1184,6 +1184,95 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn hilinka_local_and_direct_queries_do_not_wait_for_stalled_proxy() {
+        use crate::common::trie::StringTrie;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Debug)]
+        struct Upstream {
+            calls: AtomicUsize,
+            stalled: bool,
+        }
+
+        #[async_trait::async_trait]
+        impl crate::app::dns::Client for Upstream {
+            fn id(&self) -> String {
+                "isolated-dns-test".into()
+            }
+            async fn exchange(
+                &self,
+                message: &op::Message,
+            ) -> anyhow::Result<op::Message> {
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                if self.stalled {
+                    std::future::pending::<()>().await;
+                }
+                Ok(super::build_dns_response_message(message, true, false))
+            }
+        }
+
+        let direct = Arc::new(Upstream {
+            calls: AtomicUsize::new(0),
+            stalled: false,
+        });
+        let proxy = Arc::new(Upstream {
+            calls: AtomicUsize::new(0),
+            stalled: true,
+        });
+        let mut groups = StringTrie::new();
+        assert!(groups.insert(
+            "hilinka-direct.invalid",
+            Arc::new(vec![direct.clone() as ThreadSafeDNSClient]),
+        ));
+        assert!(groups.insert(
+            "hilinka-proxy.invalid",
+            Arc::new(vec![proxy.clone() as ThreadSafeDNSClient]),
+        ));
+        let mut resolver = EnhancedResolver::new_default().await;
+        resolver.policy = Some(groups);
+        resolver.hilinka_policy = Some(Arc::new(crate::hilinka_policy::Policy::from_value(
+            &serde_json::json!({"dns":{"final":"smartdns","rules":[
+                {"domain":["connectivitycheck.platform.hicloud.com"],"server":"smartdns-direct"}
+            ]},"rule_sets":{}})
+        ).unwrap()));
+
+        let proxy_request = query("www.google.com", rr::RecordType::A);
+        let mut stalled = Box::pin(resolver.exchange(&proxy_request));
+        assert!(futures::poll!(&mut stalled).is_pending());
+        assert_eq!(proxy.calls.load(Ordering::Relaxed), 1);
+        for (host, kind) in [
+            ("lb._dns-sd._udp.lan.", rr::RecordType::PTR),
+            ("236.33.168.192.in-addr.arpa.", rr::RecordType::PTR),
+            ("_dns.resolver.arpa.", rr::RecordType::SVCB),
+            ("printer.local.", rr::RecordType::A),
+        ] {
+            let request = query(host, kind);
+            let reply = tokio::time::timeout(
+                std::time::Duration::from_millis(100),
+                resolver.exchange(&request),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(reply.metadata.id, request.metadata.id);
+            assert_eq!(reply.metadata.response_code, op::ResponseCode::NoError);
+            assert!(reply.answers.is_empty());
+        }
+        assert_eq!(direct.calls.load(Ordering::Relaxed), 0);
+        let request =
+            query("connectivitycheck.platform.hicloud.com", rr::RecordType::A);
+        tokio::time::timeout(
+            std::time::Duration::from_millis(100),
+            resolver.exchange(&request),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(direct.calls.load(Ordering::Relaxed), 1);
+        assert_eq!(proxy.calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
     async fn concurrent_lookup_survives_leader_cancellation_and_shares_errors() {
         use std::{
             sync::atomic::{AtomicBool, AtomicUsize, Ordering},

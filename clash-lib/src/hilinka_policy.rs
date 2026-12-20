@@ -113,6 +113,8 @@ impl Condition {
                             Some("HTTPS") => 65,
                             Some("SVCB") => 64,
                             Some("TXT") => 16,
+                            Some("PTR") => 12,
+                            Some("SRV") => 33,
                             Some("MX") => 15,
                             Some(other) => {
                                 bail!("unsupported DNS query type {other}")
@@ -226,6 +228,49 @@ impl Condition {
     }
 }
 
+/// 本机服务发现与 RFC 6303 私网反向区没有公网权威答案，直接返回 NODATA。
+/// 避免后台发现请求占用代理 DNS 连接；公网反向区仍按原有规则处理。
+fn local_empty_query(host: &str, query: u16) -> bool {
+    if host == "_dns.resolver.arpa"
+        || host.ends_with("._dns-sd._udp.lan")
+        || host.ends_with("._dns-sd._udp.home.arpa")
+        || host == "local"
+        || host.ends_with(".local")
+    {
+        return true;
+    }
+    if query != 12 {
+        return false;
+    }
+    if [
+        "10.in-addr.arpa",
+        "168.192.in-addr.arpa",
+        "127.in-addr.arpa",
+        "254.169.in-addr.arpa",
+        "18.198.in-addr.arpa",
+        "19.198.in-addr.arpa",
+        "c.f.ip6.arpa",
+        "d.f.ip6.arpa",
+        "8.e.f.ip6.arpa",
+        "9.e.f.ip6.arpa",
+        "a.e.f.ip6.arpa",
+        "b.e.f.ip6.arpa",
+    ]
+    .iter()
+    .any(|zone| {
+        host == *zone
+            || host
+                .strip_suffix(zone)
+                .is_some_and(|prefix| prefix.ends_with('.'))
+    }) {
+        return true;
+    }
+    host.strip_suffix(".172.in-addr.arpa")
+        .and_then(|prefix| prefix.rsplit('.').next())
+        .and_then(|second| second.parse::<u8>().ok())
+        .is_some_and(|second| (16..=31).contains(&second))
+}
+
 impl Policy {
     pub fn load(path: &Path) -> Result<Self> {
         Self::from_value(&serde_json::from_slice(&std::fs::read(path)?)?)
@@ -302,6 +347,9 @@ impl Policy {
     }
     pub fn select(&self, host: &str, query: u16) -> Group {
         let host = host.trim_end_matches('.').to_ascii_lowercase();
+        if local_empty_query(&host, query) {
+            return Group::Empty;
+        }
         self.rules
             .iter()
             .find(|rule| rule.condition.matches(&host, query, &self.sets, 0))
@@ -334,5 +382,34 @@ mod tests {
     #[test]
     fn missing_provider_is_an_error_instead_of_unmatched_rule() {
         assert!(Policy::from_value(&json!({"dns":{"final":"smartdns","rules":[{"rule_set":["missing"],"server":"smartdns"}]},"rule_sets":{}})).is_err());
+    }
+    #[test]
+    fn local_discovery_and_private_reverse_queries_do_not_use_public_upstreams() {
+        let p = Policy::from_value(
+            &json!({"dns":{"final":"smartdns","rules":[]},"rule_sets":{}}),
+        )
+        .unwrap();
+        for (host, kind) in [
+            ("lb._dns-sd._udp.lan.", 12),
+            ("236.33.168.192.in-addr.arpa.", 12),
+            ("lb._dns-sd._udp.0.126.126.10.in-addr.arpa.", 12),
+            ("1.16.172.in-addr.arpa", 12),
+            ("1.31.172.in-addr.arpa", 12),
+            ("_dns.resolver.arpa.", 64),
+            ("printer.local", 1),
+        ] {
+            assert_eq!(p.select(host, kind), Group::Empty, "{host}");
+        }
+        for host in [
+            "8.8.8.8.in-addr.arpa",
+            "1.15.172.in-addr.arpa",
+            "1.32.172.in-addr.arpa",
+            "www.google.com",
+            "notlocal.example",
+            "local.example",
+            "lb._dns-sd._udp.example.com",
+        ] {
+            assert_eq!(p.select(host, 12), Group::Proxy, "{host}");
+        }
     }
 }
